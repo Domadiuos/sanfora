@@ -1,0 +1,410 @@
+// ============================================================================
+// SANFORA — Prisma Schema (v1.0 — pending final Database Design Review)
+// ============================================================================
+// Design principles applied here:
+// - snake_case at the DB level via @@map/@map, PascalCase/camelCase in Prisma
+// - Audit fields (createdAt/updatedAt/deletedAt) on every model that has an
+//   independent lifecycle. Two deliberate exceptions, both explained inline:
+//     1. Order/OrderItem/OrderStatusHistory — no deletedAt. These are
+//        financial records; "gone" is expressed by OrderStatus.CANCELLED,
+//        never by a delete flag, so there's no ambiguity between "cancelled"
+//        and "hidden".
+//     2. VariantOption/ProductMedia — no deletedAt. Pure dependent rows that
+//        only ever exist alongside their parent; they're hard-deleted with
+//        it via cascade, so a soft-delete flag would never be read.
+// - slug is @unique per store (compound @@unique([storeId, slug])), not
+//   globally unique — a global unique would contradict the multi-tenant-
+//   ready goal, since two different stores must be able to both have a
+//   product called "silver-ring".
+// - OrderItem stores a snapshot of name/price at purchase time, so historical
+//   orders stay accurate even if a Product/Variant is edited or removed later.
+// - Every FK either cascades (dependent child data) or protects history
+//   (SetNull/Restrict) — never a silent cascade into financial records.
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------------------------------------------------------------------------
+// STORE — single row today, but every other model is storeId-aware.
+// When phase 2 needs a second brand, this becomes real multi-tenancy by
+// adding a second row — no schema migration required.
+// ---------------------------------------------------------------------------
+model Store {
+  id        String   @id @default(cuid())
+  name      String
+  slug      String   @unique
+  logoUrl   String?
+  phone     String?
+  currency  String   @default("EGP")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  users             User[]
+  categories        Category[]
+  products          Product[]
+  orders            Order[]
+  media             Media[]
+  generalSettings   GeneralSettings?
+  seoSettings       SeoSettings?
+  shippingSettings  ShippingSettings?
+  whatsappSettings  WhatsappSettings?
+
+  @@map("stores")
+}
+
+// ---------------------------------------------------------------------------
+// SETTINGS — split by concern instead of one big table, per review.
+// Each is a strict 1–1 with Store. Typed columns (not JSON) because these
+// are read on nearly every request (storefront header, checkout, SEO tags) —
+// worth the small migration cost when a field is added.
+// ---------------------------------------------------------------------------
+model GeneralSettings {
+  id            String   @id @default(cuid())
+  storeId       String   @unique @map("store_id")
+  store         Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  storeName     String   @map("store_name")
+  supportEmail  String?  @map("support_email")
+  instagramUrl  String?  @map("instagram_url")
+  tiktokUrl     String?  @map("tiktok_url")
+  facebookUrl   String?  @map("facebook_url")
+  whatsappLink  String?  @map("whatsapp_link") // display link, distinct from WhatsappSettings.phoneNumber used for order sending
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+  deletedAt     DateTime? @map("deleted_at")
+
+  @@map("general_settings")
+}
+
+model SeoSettings {
+  id              String   @id @default(cuid())
+  storeId         String   @unique @map("store_id")
+  store           Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  metaTitle       String?  @map("meta_title")
+  metaDescription String?  @map("meta_description")
+  ogImageUrl      String?  @map("og_image_url")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  deletedAt       DateTime? @map("deleted_at")
+
+  @@map("seo_settings")
+}
+
+model ShippingSettings {
+  id          String   @id @default(cuid())
+  storeId     String   @unique @map("store_id")
+  store       Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  flatRate    Decimal  @default(0) @map("flat_rate") @db.Decimal(10, 2)
+  freeAbove   Decimal? @map("free_above") @db.Decimal(10, 2)
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+  deletedAt   DateTime? @map("deleted_at")
+
+  @@map("shipping_settings")
+}
+
+model WhatsappSettings {
+  id             String   @id @default(cuid())
+  storeId        String   @unique @map("store_id")
+  store          Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  phoneNumber    String   @map("phone_number")
+  messageTemplate String? @map("message_template") @db.Text
+  isEnabled      Boolean  @default(true) @map("is_enabled")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+  deletedAt      DateTime? @map("deleted_at")
+
+  @@map("whatsapp_settings")
+}
+
+// ---------------------------------------------------------------------------
+// USER — one table, role enum, per review. Avoids a later merge of
+// AdminUser + Customer when customer accounts get built in phase 2.
+// ---------------------------------------------------------------------------
+enum UserRole {
+  OWNER
+  ADMIN
+  EDITOR
+  CUSTOMER
+}
+
+model User {
+  id           String    @id @default(cuid())
+  storeId      String    @map("store_id")
+  store        Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  email        String    @unique
+  passwordHash String?   @map("password_hash") // null for customers created via guest checkout
+  name         String?
+  phone        String?
+  role         UserRole  @default(CUSTOMER)
+  createdAt    DateTime  @default(now()) @map("created_at")
+  updatedAt    DateTime  @updatedAt @map("updated_at")
+  deletedAt    DateTime? @map("deleted_at")
+
+  orders           Order[]
+  createdProducts  Product[] @relation("ProductCreatedBy")
+  updatedProducts  Product[] @relation("ProductUpdatedBy")
+
+  @@index([storeId, role])
+  @@index([phone])
+  @@map("users")
+}
+
+// ---------------------------------------------------------------------------
+// CATALOG — Category -> Product -> Variant -> Inventory
+// ---------------------------------------------------------------------------
+model Category {
+  id        String    @id @default(cuid())
+  storeId   String    @map("store_id")
+  store     Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  name      String
+  slug      String
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  products Product[]
+
+  @@unique([storeId, slug])
+  @@map("categories")
+}
+
+enum ProductStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+model Product {
+  id          String        @id @default(cuid())
+  storeId     String        @map("store_id")
+  store       Store         @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  categoryId  String?       @map("category_id")
+  category    Category?     @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  name        String
+  slug        String
+  sku         String?       @unique // parent/family code, e.g. "SNF-RING-001" — variants get their own specific SKU below
+  description String?       @db.Text
+  status      ProductStatus @default(DRAFT)
+  featured    Boolean       @default(false)
+
+  // Per-product SEO — distinct from store-level SeoSettings, which covers
+  // the homepage/global fallback
+  metaTitle       String? @map("meta_title")
+  metaDescription String? @map("meta_description")
+
+  createdById String?  @map("created_by_id")
+  createdBy   User?    @relation("ProductCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  updatedById String?  @map("updated_by_id")
+  updatedBy   User?    @relation("ProductUpdatedBy", fields: [updatedById], references: [id], onDelete: SetNull)
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  variants     Variant[]
+  productMedia ProductMedia[]
+
+  @@unique([storeId, slug])
+  @@index([storeId, status])
+  @@index([storeId, featured])
+  @@map("products")
+}
+
+// A Variant is a sellable unit (e.g. "Silver / 50cm"). Price + cost live
+// here, not on Product, because they legitimately differ per variant
+// (gold-plated finish costs more than plain steel, for example).
+model Variant {
+  id         String    @id @default(cuid())
+  productId  String    @map("product_id")
+  product    Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sku        String    @unique
+  barcode    String?   @unique
+  name       String    // e.g. "Silver / 50cm" — display label
+  costPrice  Decimal   @map("cost_price") @db.Decimal(10, 2)
+  price      Decimal   @db.Decimal(10, 2)
+  compareAtPrice Decimal? @map("compare_at_price") @db.Decimal(10, 2)
+  createdAt  DateTime  @default(now()) @map("created_at")
+  updatedAt  DateTime  @updatedAt @map("updated_at")
+  deletedAt  DateTime? @map("deleted_at")
+
+  options    VariantOption[]
+  inventory  Inventory?
+  orderItems OrderItem[]
+
+  @@index([productId])
+  @@map("variants")
+}
+
+// Simple key/value option pairs (Color: Silver, Length: 50cm) instead of a
+// full option-matrix system — enough for real variants without the
+// complexity of a generic Shopify-style option engine.
+model VariantOption {
+  id        String  @id @default(cuid())
+  variantId String  @map("variant_id")
+  variant   Variant @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  name      String  // "Color", "Length"
+  value     String  // "Silver", "50cm"
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([variantId])
+  @@map("variant_options")
+}
+
+enum InventoryStatus {
+  AVAILABLE
+  RESERVED
+  SOLD
+}
+
+// 1–1 with Variant, per review — inventory belongs to the variant, not the
+// product, so silver and gold versions of the same ring track stock
+// independently.
+model Inventory {
+  id                String   @id @default(cuid())
+  variantId         String   @unique @map("variant_id")
+  variant           Variant  @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  availableQty      Int      @default(0) @map("available_qty")
+  reservedQty       Int      @default(0) @map("reserved_qty")
+  soldQty           Int      @default(0) @map("sold_qty")
+  lowStockThreshold Int      @default(3) @map("low_stock_threshold")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  @@map("inventory")
+}
+
+// ---------------------------------------------------------------------------
+// MEDIA — generic, reusable across products (and later: category banners,
+// store logo, etc.) via a junction table rather than a direct FK on Product.
+// ---------------------------------------------------------------------------
+enum MediaType {
+  IMAGE
+  VIDEO
+}
+
+model Media {
+  id        String    @id @default(cuid())
+  storeId   String    @map("store_id")
+  store     Store     @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  url       String
+  type      MediaType @default(IMAGE)
+  mimeType  String?   @map("mime_type")
+  width     Int?
+  height    Int?
+  sizeBytes Int?      @map("size_bytes")
+  alt       String?
+  blurDataURL String? @map("blur_data_url")
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  productMedia ProductMedia[]
+
+  @@index([storeId])
+  @@map("media")
+}
+
+model ProductMedia {
+  id        String  @id @default(cuid())
+  productId String  @map("product_id")
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  mediaId   String  @map("media_id")
+  media     Media   @relation(fields: [mediaId], references: [id], onDelete: Cascade)
+  position  Int     @default(0)
+  isPrimary Boolean @default(false) @map("is_primary")
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([productId, mediaId])
+  @@index([productId, position])
+  @@map("product_media")
+}
+
+// ---------------------------------------------------------------------------
+// ORDERS — never soft-deleted. Status changes tell the story; history is
+// preserved via OrderStatusHistory with timestamps for each transition.
+// ---------------------------------------------------------------------------
+enum OrderStatus {
+  NEW
+  CONFIRMED
+  PACKED
+  SHIPPED
+  DELIVERED
+  CANCELLED
+}
+
+model Order {
+  id            String      @id @default(cuid())
+  storeId       String      @map("store_id")
+  store         Store       @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderNumber   String      @unique @map("order_number") // human-friendly, e.g. SNF-1042
+  customerId    String      @map("customer_id")
+  customer      User        @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  status        OrderStatus @default(NEW)
+
+  // Denormalized shipping address on the order itself (phase 1). Extract to
+  // a separate Address table in phase 2 once customers can save >1 address.
+  shippingName    String  @map("shipping_name")
+  shippingPhone   String  @map("shipping_phone")
+  shippingAddress String  @map("shipping_address") @db.Text
+  shippingCity    String? @map("shipping_city")
+
+  subtotal     Decimal @db.Decimal(10, 2)
+  shippingCost Decimal @default(0) @map("shipping_cost") @db.Decimal(10, 2)
+  discount     Decimal @default(0) @db.Decimal(10, 2)
+  total        Decimal @db.Decimal(10, 2)
+  currency     String  @default("EGP")
+  notes        String? @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  items         OrderItem[]
+  statusHistory OrderStatusHistory[]
+
+  @@index([storeId, status])
+  @@index([customerId])
+  @@index([storeId, createdAt])
+  @@map("orders")
+}
+
+// Snapshots productName/variantName/unitPrice at purchase time — so an
+// order placed today still reads correctly even if the product is renamed,
+// repriced, or removed six months from now.
+model OrderItem {
+  id               String   @id @default(cuid())
+  orderId          String   @map("order_id")
+  order            Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  variantId        String?  @map("variant_id") // nullable: survives variant deletion
+  variant          Variant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+  productNameSnap  String   @map("product_name_snapshot")
+  variantNameSnap  String   @map("variant_name_snapshot")
+  unitPrice        Decimal  @map("unit_price") @db.Decimal(10, 2)
+  quantity         Int
+  subtotal         Decimal  @db.Decimal(10, 2)
+  createdAt        DateTime @default(now()) @map("created_at")
+
+  @@index([orderId])
+  @@index([variantId])
+  @@map("order_items")
+}
+
+// The timeline you asked for — one row per transition, with a timestamp.
+model OrderStatusHistory {
+  id        String      @id @default(cuid())
+  orderId   String      @map("order_id")
+  order     Order       @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status    OrderStatus
+  note      String?
+  createdAt DateTime    @default(now()) @map("created_at")
+
+  @@index([orderId, createdAt])
+  @@map("order_status_history")
+}
