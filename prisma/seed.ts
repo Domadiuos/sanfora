@@ -69,7 +69,8 @@ async function main() {
     create: {
       storeId: store.id,
       metaTitle: "SANFORA — Timeless Accessories",
-      metaDescription: "Minimal stainless steel accessories. Designed with intention. Made to stay.",
+      metaDescription:
+        "Minimal stainless steel accessories. Designed with intention. Made to stay.",
     },
   });
 
@@ -78,7 +79,7 @@ async function main() {
     update: {},
     create: {
       storeId: store.id,
-      flatRate: 0, // set the real flat rate from the admin Settings screen once it exists
+      flatRate: 0,
     },
   });
 
@@ -96,10 +97,7 @@ async function main() {
 
   await prisma.user.upsert({
     where: {
-      storeId_email: {
-        storeId: store.id,
-        email: ownerEmail,
-      },
+      email: ownerEmail,
     },
     update: {},
     create: {
